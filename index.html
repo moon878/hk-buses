@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Next Bus</title>
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Next Bus">
+<meta name="theme-color" content="#f3f4f1" media="(prefers-color-scheme:light)">
+<meta name="theme-color" content="#111412" media="(prefers-color-scheme:dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<style>
+:root{color-scheme:light dark;--bg:#f3f4f1;--card:#fff;--ink:#171a18;--mute:#626a65;--line:#dfe2dc;--live:#087a45;--warn:#9a4a00}
+@media(prefers-color-scheme:dark){:root{--bg:#111412;--card:#1c201e;--ink:#f1f3f0;--mute:#a0a8a3;--line:#303532;--live:#4fd08d;--warn:#ffb45c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.35 -apple-system,system-ui,sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:560px;margin:auto;padding:calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 28px)}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;touch-action:manipulation}
+:focus-visible{outline:3px solid var(--live);outline-offset:2px}
+.dirs{display:grid;grid-template-columns:1fr 1fr;gap:4px;background:var(--line);padding:4px;border-radius:14px}
+.dirs button{min-height:48px;border:0;border-radius:10px;background:none;font-weight:600;padding:4px 8px;overflow-wrap:anywhere}
+.dirs button[aria-pressed=true]{background:var(--card)}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0;color:var(--mute);font-size:14px}
+.bar button,.step button{min-width:44px;min-height:44px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:0 12px}
+.step{display:flex;align-items:center;gap:8px}
+.step b{color:var(--ink);min-width:48px;text-align:center}
+#warn{color:var(--warn);margin:0 0 12px;font-size:14px}#warn:empty{display:none}
+ul{list-style:none;margin:0;padding:0;background:var(--card);border-radius:14px;overflow:hidden}
+li{display:grid;grid-template-columns:68px 1fr auto;gap:12px;align-items:center;padding:12px 14px}
+li+li{border-top:1px solid var(--line)}
+.r{font-weight:700;font-size:19px;text-align:center;border-radius:8px;padding:5px 2px;color:#fff;background:#c4122f}
+.r.ctb{background:#ffd21f;color:#171a18}.r.gmb{background:#08753f}
+.stop{font-weight:600}.sub{color:var(--mute);font-size:13px}
+.eta{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.n{font-size:28px;font-weight:700;line-height:1.05}.n small{font-size:14px;font-weight:600}
+.live .n{color:var(--live)}.none .n,.late .n{font-size:15px;color:var(--mute)}
+.foot{color:var(--mute);font-size:13px;margin:12px 2px}
+dialog{border:0;border-radius:16px;background:var(--card);color:var(--ink);width:min(92vw,400px);padding:20px}
+dialog::backdrop{background:#0008}
+dialog h2{margin:0 0 4px;font-size:19px}
+dialog label{display:block;margin:14px 0 0;font-weight:600}
+dialog input{width:100%;min-height:44px;margin-top:4px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px;font-size:16px}
+dialog button{width:100%;min-height:48px;margin-top:18px;border:0;border-radius:10px;background:var(--ink);color:var(--card);font-weight:600}
+</style>
+</head>
+<body>
+<main>
+  <div class="dirs"><button id="d0"></button><button id="d1"></button></div>
+  <div class="bar">
+    <div class="step"><span>Walk to stop</span><button id="minus" aria-label="Less walking time">−</button><b id="walk"></b><button id="plus" aria-label="More walking time">+</button></div>
+    <button id="names">Names</button>
+  </div>
+  <p id="warn" role="status"></p>
+  <ul id="list"></ul>
+  <div class="bar"><span id="upd">Loading…</span><button id="refresh">Refresh</button></div>
+  <p class="foot">Green times are tracked live. Others come from the timetable. The large number is the next bus you can reach with your walking time.</p>
+</main>
+<dialog id="dlg"><form method="dialog">
+  <h2>Name your places</h2><span class="sub">Saved only on this device.</span>
+  <label>First place<input id="na" maxlength="24" autocomplete="off"></label>
+  <label>Second place<input id="nb" maxlength="24" autocomplete="off"></label>
+  <button>Save</button>
+</form></dialog>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const KMB="https://data.etabus.gov.hk/v1/transport/kmb/stop-eta/";
+// Each source is one API call: the stop it covers and the routes wanted there.
+const kmb=(stop,dir,board,off,routes)=>({id:stop,op:"kmb",name:"KMB",url:KMB+stop,board,off,routes,
+  parse:j=>j.data.filter(e=>e.dir===dir).map(e=>({route:e.route,eta:e.eta,note:e.rmk_en}))});
+const DIRS=[
+ [ kmb("3CB94742E4B5E3E5","I","Wylie Road","Pak Kung Street",["11","14","26","93K"]),
+   kmb("4CA486B230A34D3A","I","Wylie Road","Fat Kwong Street",["2E","6C","6F"]),
+   {id:"001691",op:"ctb",name:"Citybus",url:"https://rt.data.gov.hk/v2/transport/citybus/eta/CTB/001691/A22",
+    board:"Wylie Road",off:"Pak Kung Street",routes:["A22"],
+    parse:j=>j.data.filter(e=>e.dir==="I").map(e=>({route:e.route,eta:e.eta,note:e.rmk_en}))} ],
+ [ kmb("4A0370F0CA6A89B2",null,"Hok Yuen Street","Oi Man Estate",["45","241X"]),
+   {id:"20014326",op:"gmb",name:"Minibus",url:"https://data.etagmb.gov.hk/eta/stop/20014326",
+    board:"Fat Kwong Street",off:"Oi Man Estate",routes:["8","8S"],
+    parse:j=>{const R={2006309:"8",2006312:"8",2006314:"8",2006315:"8S",2006317:"8S"};
+      return j.data.filter(d=>R[d.route_id]&&d.route_seq===1).flatMap(d=>(d.eta||[]).map(e=>({route:R[d.route_id],eta:e.timestamp,note:e.remarks_en})))}} ]
+];
+// 45 runs "O" and 241X runs "I" from this stop, so match each route's own direction.
+DIRS[1][0].parse=j=>j.data.filter(e=>e.dir===({"45":"O","241X":"I"})[e.route]).map(e=>({route:e.route,eta:e.eta,note:e.rmk_en}));
+
+const load=(k,d)=>{try{return {...d,...JSON.parse(localStorage.getItem(k))}}catch{return d}};
+const S=load("nextbus",{dir:0,walk0:5,walk1:5,a:"A",b:"B"});
+const save=()=>{try{localStorage.setItem("nextbus",JSON.stringify(S))}catch{}};
+const store={};  // source id -> {items, at, failed}
+const pending=new Set();
+
+async function pull(src){
+  if(pending.has(src.id))return;
+  pending.add(src.id);
+  const ac=new AbortController(),t=setTimeout(()=>ac.abort(),12000);
+  try{
+    const r=await fetch(src.url,{signal:ac.signal,cache:"no-store"});
+    if(!r.ok)throw Error(r.status);
+    const seen=new Set();
+    const items=src.parse(await r.json()).filter(e=>{
+      const k=e.route+"|"+e.eta;   // KMB repeats a bus once per service type
+      return src.routes.includes(e.route)&&!seen.has(k)&&seen.add(k);
+    }).map(e=>({route:e.route,t:e.eta?Date.parse(e.eta):null,note:e.note||""}));
+    store[src.id]={items,at:Date.now(),failed:false};
+  }catch{ store[src.id]={...(store[src.id]||{items:[],at:0}),failed:true}; }
+  finally{clearTimeout(t);pending.delete(src.id);render();}
+}
+const refresh=()=>{if(!document.hidden)DIRS[S.dir].forEach(pull)};
+
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const clock=t=>new Date(t).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit",timeZone:"Asia/Hong_Kong"});
+const mins=t=>Math.max(0,Math.floor((t-Date.now())/60000));
+
+function render(){
+  const now=Date.now(),walk=S["walk"+S.dir];
+  $("d0").textContent=S.a+" → "+S.b; $("d1").textContent=S.b+" → "+S.a;
+  [0,1].forEach(i=>$("d"+i).setAttribute("aria-pressed",S.dir===i));
+  $("walk").textContent=walk+" min";
+  const rows=[];
+  for(const src of DIRS[S.dir]){
+    const st=store[src.id];
+    for(const route of src.routes){
+      const all=(st?st.items:[]).filter(e=>e.route===route);
+      const up=all.filter(e=>e.t&&e.t>now-20000).sort((a,b)=>a.t-b.t);
+      const ok=up.filter(e=>e.t-now>=walk*60000);
+      rows.push({src,st,route,up,best:ok[0],next:ok.slice(1),missed:up.filter(e=>!ok.includes(e)),note:(all.find(e=>!e.t)||{}).note});
+    }
+  }
+  const key=r=>r.best?r.best.t:r.up.length?8e15:9e15;
+  rows.sort((a,b)=>key(a)-key(b));
+  $("list").replaceChildren(...rows.map(r=>{
+    const li=el("li"),mid=el("div"),eta=el("div","eta");
+    const badge=el("div","r "+r.src.op,r.route);
+    mid.append(el("div","stop",r.src.board),el("div","sub",r.src.name+" · off at "+r.src.off));
+    if(r.missed.length&&r.best)mid.append(el("div","sub","Too soon: "+r.missed.map(e=>mins(e.t)+" min").join(", ")));
+    if(r.best){
+      const live=!/scheduled/i.test(r.best.note);
+      if(live)li.className="live";
+      const m=mins(r.best.t),n=el("div","n",m<1?"Now":m);
+      if(m>=1)n.append(el("small","", " min"));
+      eta.append(n,el("div","sub",clock(r.best.t)+(live?" live":"")));
+      if(r.next.length)eta.append(el("div","sub","then "+r.next.map(e=>mins(e.t)).join(", ")));
+      if(r.best.note&&live)mid.append(el("div","sub",r.best.note));
+    }else if(r.up.length){
+      li.className="late";eta.append(el("div","n","Too soon"),el("div","sub","in "+r.up.map(e=>mins(e.t)).join(", ")+" min"));
+    }else{
+      li.className="none";
+      eta.append(el("div","n",!r.st?"Loading…":r.st.failed?"No data":"No bus listed"));
+      if(r.note)mid.append(el("div","sub",r.note));
+    }
+    li.append(badge,mid,eta);return li;
+  }));
+  const sts=DIRS[S.dir].map(s=>[s,store[s.id]]);
+  const bad=[...new Set(sts.filter(([,s])=>s&&s.failed).map(([s])=>s.name))];
+  $("warn").textContent=bad.length?"Couldn't update "+bad.join(" and ")+(navigator.onLine?". Retrying every 30 seconds; times shown may be old.":": you're offline. Times shown may be old."):"";
+  const ats=sts.map(([,s])=>s&&s.at).filter(Boolean);
+  $("upd").textContent=ats.length?"Updated "+new Date(Math.min(...ats)).toLocaleTimeString("en-GB",{timeZone:"Asia/Hong_Kong"}):bad.length?"Not updated yet":"Loading…";
+}
+
+[0,1].forEach(i=>$("d"+i).onclick=()=>{S.dir=i;save();render();refresh()});
+const step=d=>{const k="walk"+S.dir;S[k]=Math.min(30,Math.max(0,S[k]+d));save();render()};
+$("minus").onclick=()=>step(-1);$("plus").onclick=()=>step(1);
+$("refresh").onclick=refresh;
+$("names").onclick=()=>{$("na").value=S.a;$("nb").value=S.b;$("dlg").showModal()};
+$("dlg").onclose=()=>{S.a=$("na").value.trim()||"A";S.b=$("nb").value.trim()||"B";save();render()};
+document.addEventListener("visibilitychange",()=>{render();refresh()});
+addEventListener("pageshow",refresh);addEventListener("online",refresh);addEventListener("offline",render);
+setInterval(refresh,30000);setInterval(()=>{if(!document.hidden)render()},5000);
+render();refresh();
+</script>
+</body>
+</html>

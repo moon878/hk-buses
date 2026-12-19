@@ -39,6 +39,7 @@ li+li{border-top:1px solid var(--line)}
 .eta{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .n{font-size:28px;font-weight:700;line-height:1.05}.n small{font-size:14px;font-weight:600}
 .live .n{color:var(--live)}.none .n,.late .n{font-size:15px;color:var(--mute)}
+#refresh{min-width:118px;flex:none}#refresh:disabled{opacity:.6}
 .foot{color:var(--mute);font-size:13px;margin:12px 2px}
 dialog{border:0;border-radius:16px;background:var(--card);color:var(--ink);width:min(92vw,400px);padding:20px}
 dialog::backdrop{background:#0008}
@@ -58,7 +59,7 @@ dialog button{width:100%;min-height:48px;margin-top:18px;border:0;border-radius:
   <p id="warn" role="status"></p>
   <ul id="list"></ul>
   <div class="bar"><span id="upd">Loading…</span><button id="refresh">Refresh</button></div>
-  <p class="foot">Green times are tracked live. Others come from the timetable. The large number is the next bus you can reach with your walking time.</p>
+  <p class="foot">Green times are tracked live and can still move by a few minutes. Timetable times are for buses that haven’t set off, so they can change or disappear. Citybus doesn’t say which kind its times are. The large number is the next bus you can reach with your walking time.</p>
 </main>
 <dialog id="dlg"><form method="dialog">
   <h2>Name your places</h2><span class="sub">Saved only on this device.</span>
@@ -92,25 +93,40 @@ const load=(k,d)=>{try{return {...d,...JSON.parse(localStorage.getItem(k))}}catc
 const S=load("nextbus",{dir:0,walk0:5,walk1:5,a:"A",b:"B"});
 const save=()=>{try{localStorage.setItem("nextbus",JSON.stringify(S))}catch{}};
 const store={};  // source id -> {items, at, failed}
-const pending=new Set();
+const active={}; // source id -> AbortController of the newest request
 
-async function pull(src){
-  if(pending.has(src.id))return;
-  pending.add(src.id);
-  const ac=new AbortController(),t=setTimeout(()=>ac.abort(),12000);
+// force: drop a request that may have stalled while the phone was asleep and start again
+async function pull(src,force){
+  if(active[src.id]){if(!force)return;active[src.id].abort();}
+  const ac=active[src.id]=new AbortController(),t=setTimeout(()=>ac.abort(),12000);
+  let next;
   try{
     const r=await fetch(src.url,{signal:ac.signal,cache:"no-store"});
     if(!r.ok)throw Error(r.status);
-    const seen=new Set();
-    const items=src.parse(await r.json()).filter(e=>{
+    const j=await r.json(),seen=new Set();
+    const items=src.parse(j).filter(e=>{
       const k=e.route+"|"+e.eta;   // KMB repeats a bus once per service type
       return src.routes.includes(e.route)&&!seen.has(k)&&seen.add(k);
     }).map(e=>({route:e.route,t:e.eta?Date.parse(e.eta):null,note:e.note||""}));
-    store[src.id]={items,at:Date.now(),failed:false};
-  }catch{ store[src.id]={...(store[src.id]||{items:[],at:0}),failed:true}; }
-  finally{clearTimeout(t);pending.delete(src.id);render();}
+    // When the operator last recalculated, which can be a minute or more before we asked
+    const stamps=j.data.map(e=>Date.parse(e.data_timestamp)).filter(Boolean);
+    next={items,at:Date.now(),asOf:stamps.length?Math.max(...stamps):Date.parse(j.generated_timestamp)||null,failed:false};
+  }catch{ next={...(store[src.id]||{items:[],at:0}),failed:true}; }
+  clearTimeout(t);
+  if(active[src.id]!==ac)return; // a newer request replaced this one
+  delete active[src.id];store[src.id]=next;render();
 }
-const refresh=()=>{if(!document.hidden)DIRS[S.dir].forEach(pull)};
+// Not gated on document.hidden: iOS home-screen apps can report it wrongly after resuming.
+const refresh=()=>DIRS[S.dir].forEach(s=>pull(s));
+let last=0;
+const resume=()=>{render();if(Date.now()-last>2000){last=Date.now();DIRS[S.dir].forEach(s=>pull(s,true))}};
+async function tapRefresh(){
+  const b=$("refresh");b.disabled=true;b.textContent="Refreshing…";
+  await Promise.all([...DIRS[S.dir].map(s=>pull(s,true)),new Promise(r=>setTimeout(r,500))]);
+  const ok=DIRS[S.dir].every(s=>store[s.id]&&!store[s.id].failed);
+  b.disabled=false;b.textContent=ok?"Refreshed ✓":"Try again";
+  setTimeout(()=>{if(!b.disabled)b.textContent="Refresh"},2000);
+}
 
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
 const clock=t=>new Date(t).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit",timeZone:"Asia/Hong_Kong"});
@@ -139,13 +155,13 @@ function render(){
     mid.append(el("div","stop",r.src.board),el("div","sub",r.src.name+" · off at "+r.src.off));
     if(r.missed.length&&r.best)mid.append(el("div","sub","Too soon: "+r.missed.map(e=>mins(e.t)+" min").join(", ")));
     if(r.best){
-      const live=!/scheduled/i.test(r.best.note);
+      const live=r.src.op!=="ctb"&&!/scheduled/i.test(r.best.note);
       if(live)li.className="live";
       const m=mins(r.best.t),n=el("div","n",m<1?"Now":m);
       if(m>=1)n.append(el("small","", " min"));
-      eta.append(n,el("div","sub",clock(r.best.t)+(live?" live":"")));
+      eta.append(n,el("div","sub",clock(r.best.t)+(live?" live":r.src.op==="ctb"?" estimate":" timetable")));
       if(r.next.length)eta.append(el("div","sub","then "+r.next.map(e=>mins(e.t)).join(", ")));
-      if(r.best.note&&live)mid.append(el("div","sub",r.best.note));
+      if(r.best.note&&!/scheduled/i.test(r.best.note))mid.append(el("div","sub",r.best.note));
     }else if(r.up.length){
       li.className="late";eta.append(el("div","n","Too soon"),el("div","sub","in "+r.up.map(e=>mins(e.t)).join(", ")+" min"));
     }else{
@@ -158,19 +174,21 @@ function render(){
   const sts=DIRS[S.dir].map(s=>[s,store[s.id]]);
   const bad=[...new Set(sts.filter(([,s])=>s&&s.failed).map(([s])=>s.name))];
   $("warn").textContent=bad.length?"Couldn't update "+bad.join(" and ")+(navigator.onLine?". Retrying every 30 seconds; times shown may be old.":": you're offline. Times shown may be old."):"";
-  const ats=sts.map(([,s])=>s&&s.at).filter(Boolean);
-  $("upd").textContent=ats.length?"Updated "+new Date(Math.min(...ats)).toLocaleTimeString("en-GB",{timeZone:"Asia/Hong_Kong"}):bad.length?"Not updated yet":"Loading…";
+  const hms=t=>new Date(t).toLocaleTimeString("en-GB",{timeZone:"Asia/Hong_Kong"});
+  const ats=sts.map(([,s])=>s&&s.at).filter(Boolean),asOf=sts.map(([,s])=>s&&s.asOf).filter(Boolean);
+  $("upd").textContent=ats.length?"Checked "+hms(Math.min(...ats))+(asOf.length?" · operator data from "+hms(Math.min(...asOf)):""):bad.length?"Not updated yet":"Loading…";
+  if(!bad.length&&asOf.length&&now-Math.min(...asOf)>300000)$("warn").textContent="The operator's data is more than 5 minutes old, so times may be off.";
 }
 
 [0,1].forEach(i=>$("d"+i).onclick=()=>{S.dir=i;save();render();refresh()});
 const step=d=>{const k="walk"+S.dir;S[k]=Math.min(30,Math.max(0,S[k]+d));save();render()};
 $("minus").onclick=()=>step(-1);$("plus").onclick=()=>step(1);
-$("refresh").onclick=refresh;
+$("refresh").onclick=tapRefresh;
 $("names").onclick=()=>{$("na").value=S.a;$("nb").value=S.b;$("dlg").showModal()};
 $("dlg").onclose=()=>{S.a=$("na").value.trim()||"A";S.b=$("nb").value.trim()||"B";save();render()};
-document.addEventListener("visibilitychange",()=>{render();refresh()});
-addEventListener("pageshow",refresh);addEventListener("online",refresh);addEventListener("offline",render);
-setInterval(refresh,30000);setInterval(()=>{if(!document.hidden)render()},5000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)resume()});
+addEventListener("pageshow",resume);addEventListener("focus",resume);addEventListener("online",resume);addEventListener("offline",render);
+setInterval(refresh,30000);setInterval(render,5000);
 render();refresh();
 </script>
 </body>
